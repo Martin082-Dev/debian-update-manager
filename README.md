@@ -1,4 +1,4 @@
-# Debian Update Manager
+# Debian Update Manager Versione: 1.8.6
 
 Un gestore di aggiornamenti leggero e personalizzato per Debian (e derivate).
 Sostituisce i vecchi strumenti di notifica integrando APT, Flatpak e il controllo della tray in un'unica interfaccia grafica moderna.
