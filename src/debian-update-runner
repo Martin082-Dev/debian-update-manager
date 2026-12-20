@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+import subprocess
+import sys
+import shutil
+import os
+import time
+
+def main():
+    lock_file = "/tmp/debian-update-manager.lock"
+    if os.path.exists(lock_file):
+        print("Aggiornamento già in corso.")
+        return 1
+
+    terminal_cmd = []
+    try:
+        res = subprocess.run(['gsettings', 'get', 'org.gnome.desktop.default-applications.terminal', 'exec'], capture_output=True, text=True)
+        if res.returncode == 0:
+            term_name = res.stdout.strip().replace("'", "").replace('"', '')
+            if term_name and shutil.which(term_name):
+                terminal_cmd = [term_name]
+    except FileNotFoundError:
+        pass
+
+    if not terminal_cmd:
+        term_env = os.environ.get('TERMINAL')
+        if term_env and shutil.which(term_env):
+            terminal_cmd = [term_env]
+
+    if not terminal_cmd and shutil.which('gnome-terminal'):
+        terminal_cmd = ['gnome-terminal']
+    if not terminal_cmd and shutil.which('konsole'):
+        terminal_cmd = ['konsole']
+    if not terminal_cmd and shutil.which('xfce4-terminal'):
+        terminal_cmd = ['xfce4-terminal']
+        
+    if not terminal_cmd:
+        print("Errore: Nessun emulatore di terminale trovato.")
+        return 1
+
+    success_file = "/tmp/debian-update-manager.success"
+    for f in [lock_file, success_file]:
+        if os.path.exists(f):
+            os.remove(f)
+
+    with open(lock_file, 'w') as f:
+        f.write("running")
+
+    script_path = "/tmp/debian-update-manager-script.sh"
+    with open(script_path, 'w') as f:
+        f.write("#!/bin/bash\n")
+        f.write('trap "rm -f /tmp/debian-update-manager.lock" EXIT SIGHUP SIGINT SIGTERM\n')
+        f.write('pkexec /usr/bin/debian-update-helper\n')
+        f.write('touch /tmp/debian-update-manager.success\n')
+        f.write('echo -e "\\n\\n=== AGGIORNAMENTO COMPLETATO ==="\n')
+        f.write('echo "Puoi chiudere questa finestra"\n')
+        f.write('read -p ""\n')
+    os.chmod(script_path, 0o755)
+
+    term_bin = terminal_cmd[0].lower()
+
+    if 'gnome-terminal' in term_bin:
+        cmd = ['gnome-terminal', '--title=Debian Update Manager', '--', 'bash', script_path]
+    elif 'ptyxis' in term_bin:
+        cmd = ['ptyxis', '--standalone', '--title=Debian Update Manager', '--', 'bash', script_path]
+    elif 'konsole' in term_bin:
+        cmd = ['konsole', '--title', 'Debian Update Manager', '-e', 'bash', script_path]
+    elif 'xfce4-terminal' in term_bin:
+        cmd = ['xfce4-terminal', '--title=Debian Update Manager', '-x', 'bash', script_path]
+    elif 'mate-terminal' in term_bin:
+        cmd = ['mate-terminal', '--title=Debian Update Manager', '-e', f'bash {script_path}']
+    else:
+        cmd = terminal_cmd + ['-e', 'bash', script_path]
+
+    # Avvisa la tray che inizia
+    subprocess.run(['/usr/bin/pkill', '-USR2', '-f', 'debian-update-tray'])
+
+    try:
+        subprocess.Popen(cmd)
+        
+        # Aspettiamo all'infinito che il file di lock venga eliminato dal terminale
+        while os.path.exists(lock_file):
+            time.sleep(0.2)
+        
+        if os.path.exists(success_file):
+            os.remove(success_file)
+            subprocess.run(['/usr/bin/pkill', '-USR1', '-f', 'debian-update-tray'])
+            return 0
+        else:
+            subprocess.run(['/usr/bin/pkill', '-USR1', '-f', 'debian-update-tray'])
+            return 1
+            
+    except Exception as e:
+        print(f"Errore avvio terminale: {e}")
+        return 1
+    finally:
+        if os.path.exists(script_path):
+            os.remove(script_path)
+
+if __name__ == '__main__':
+    sys.exit(main())

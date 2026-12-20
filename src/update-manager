@@ -6,7 +6,8 @@ import json
 import threading
 import shutil
 import os
-import time
+import socket
+import signal
 
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
@@ -14,31 +15,79 @@ from gi.repository import Gtk, Adw, GLib, Gio
 
 APP_ID = 'io.github.martino.UpdateManager'
 
+
 def check_updates():
     try:
-        result = subprocess.run(['/usr/bin/debian-check-updates'], capture_output=True, text=True, timeout=5)
+        socket.create_connection(("1.1.1.1", 53), timeout=2)
+    except OSError:
+        return {"total": -2, "apt": -2, "flatpak": -2, "packages": [], "total_size": "0 MB", "apt_size": "0 MB"}
+
+    try:
+        result = subprocess.run(['/usr/bin/debian-check-updates'], capture_output=True, text=True, timeout=35)
         return json.loads(result.stdout)
     except subprocess.TimeoutExpired:
-        return {"total": -1, "apt": -1, "flatpak": -1}
+        return {"total": -1, "apt": -1, "flatpak": -1, "packages": [], "total_size": "0 MB", "apt_size": "0 MB"}
     except Exception:
-        return {"total": 0, "apt": 0, "flatpak": 0}
+        return {"total": -1, "apt": -1, "flatpak": -1, "packages": [], "total_size": "0 MB", "apt_size": "0 MB"}
+
+
+class ScrollableTextWindow(Adw.Window):
+    def __init__(self, parent, title, text):
+        super().__init__(transient_for=parent, modal=True)
+        self.set_title(title)
+        self.set_default_size(650, 550)
+
+        toolbar_view = Adw.ToolbarView()
+        toolbar_view.add_top_bar(Adw.HeaderBar())
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_vexpand(True)
+        scrolled.set_hexpand(True)
+
+        text_view = Gtk.TextView()
+        text_view.set_editable(False)
+        text_view.set_cursor_visible(False)
+        text_view.set_wrap_mode(Gtk.WrapMode.WORD)
+        text_view.set_margin_top(12)
+        text_view.set_margin_bottom(12)
+        text_view.set_margin_start(12)
+        text_view.set_margin_end(12)
+        text_view.get_buffer().set_text(text)
+
+        scrolled.set_child(text_view)
+        toolbar_view.set_content(scrolled)
+        self.set_content(toolbar_view)
+        self.present()
+
 
 class UpdateWindow(Adw.ApplicationWindow):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.set_title('Aggiornamenti di Sistema')
         self.set_default_size(500, 500)
+        self.current_data = {}
+        self.retry_count = 0
+
+        signal.signal(signal.SIGRTMIN + 1, self.on_external_refresh)
+
+        tray_was_running = subprocess.run(
+            ['pgrep', '-f', 'debian-update-tray'], capture_output=True
+        ).returncode == 0
+
+        if not tray_was_running:
+            subprocess.Popen(['debian-update-tray'])
+
+        self.sync_tray_on_first_check = tray_was_running
 
         toolbar_view = Adw.ToolbarView()
+
         header = Adw.HeaderBar()
-        
         self.refresh_btn = Gtk.Button(icon_name='view-refresh')
         self.refresh_btn.set_tooltip_text('Controlla ora')
         self.refresh_btn.connect('clicked', self.on_refresh_clicked)
         header.pack_end(self.refresh_btn)
-        
         toolbar_view.add_top_bar(header)
-        
+
         self.toast_overlay = Adw.ToastOverlay()
         self.toast_overlay.set_child(toolbar_view)
 
@@ -63,7 +112,7 @@ class UpdateWindow(Adw.ApplicationWindow):
         self.btn_update.set_margin_top(12)
         self.btn_update.set_margin_bottom(12)
         self.btn_update.set_sensitive(False)
-        self.btn_update.connect('clicked', self.on_update_clicked) # Ora funziona!
+        self.btn_update.connect('clicked', self.on_update_clicked)
 
         btn_row = Adw.PreferencesRow()
         btn_row.set_child(self.btn_update)
@@ -71,6 +120,24 @@ class UpdateWindow(Adw.ApplicationWindow):
 
         tools_group = Adw.PreferencesGroup(title='Strumenti')
         page.add(tools_group)
+
+        row_details = Adw.ActionRow(title='Dettagli Aggiornamenti', subtitle='Mostra la lista dei pacchetti da aggiornare')
+        self.btn_details = Gtk.Button(label='Mostra')
+        self.btn_details.add_css_class('flat')
+        self.btn_details.set_valign(Gtk.Align.CENTER)
+        self.btn_details.connect('clicked', self.on_show_details)
+        row_details.add_suffix(self.btn_details)
+        row_details.set_activatable_widget(self.btn_details)
+        tools_group.add(row_details)
+
+        row_history = Adw.ActionRow(title='Cronologia', subtitle='Ultimi aggiornamenti effettuati')
+        self.btn_history = Gtk.Button(label='Apri')
+        self.btn_history.add_css_class('flat')
+        self.btn_history.set_valign(Gtk.Align.CENTER)
+        self.btn_history.connect('clicked', self.on_show_history)
+        row_history.add_suffix(self.btn_history)
+        row_history.set_activatable_widget(self.btn_history)
+        tools_group.add(row_history)
 
         row_synaptic = Adw.ActionRow(title='Synaptic', subtitle='Gestione avanzata dei pacchetti')
         self.btn_synaptic = Gtk.Button(label='Apri')
@@ -91,14 +158,30 @@ class UpdateWindow(Adw.ApplicationWindow):
         tools_group.add(row_software)
 
         self.set_content(self.toast_overlay)
-        threading.Thread(target=self.do_check, daemon=True).start()
+        threading.Thread(
+            target=self.do_check,
+            kwargs={'sync_tray': self.sync_tray_on_first_check},
+            daemon=True
+        ).start()
+
+    def on_external_refresh(self, sig, frame):
+        GLib.idle_add(self.do_refresh)
+
+    def do_refresh(self):
+        self.retry_count = 0
+        self.set_ui_state(True)
+        self.status_row.set_title('Controllo in corso...')
+        threading.Thread(target=self.do_check, kwargs={'sync_tray': False}, daemon=True).start()
+        return False
 
     def set_ui_state(self, busy):
         self.refresh_btn.set_sensitive(not busy)
         self.btn_update.set_sensitive(not busy)
         self.btn_synaptic.set_sensitive(not busy)
         self.btn_software.set_sensitive(not busy)
-        
+        self.btn_details.set_sensitive(not busy and self.current_data.get('total', 0) > 0)
+        self.btn_history.set_sensitive(not busy)
+
         if busy:
             self.spinner.set_visible(True)
             self.spinner.start()
@@ -107,38 +190,111 @@ class UpdateWindow(Adw.ApplicationWindow):
             self.spinner.set_visible(False)
 
     def on_refresh_clicked(self, btn):
+        subprocess.run(['/usr/bin/pkill', f'-{signal.SIGRTMIN + 2}', '-f', 'debian-update-tray'], stderr=subprocess.DEVNULL)
+        self.do_refresh()
+
+    def do_check(self, sync_tray=True):
+        try:
+            data = check_updates()
+            self.current_data = data
+
+            if data.get('total', 0) >= 0:
+                try:
+                    with open('/tmp/debian-update-manager-state.json', 'w') as f:
+                        json.dump(data, f)
+                    if sync_tray:
+                        subprocess.run(
+                            ['/usr/bin/pkill', f'-{signal.SIGRTMIN + 3}', '-f', 'debian-update-tray'],
+                            stderr=subprocess.DEVNULL
+                        )
+                except Exception:
+                    pass
+        except Exception:
+            data = {"total": -1}
+        GLib.idle_add(self.update_ui, data)
+
+    def do_retry(self):
         self.set_ui_state(True)
         self.status_row.set_title('Controllo in corso...')
-        threading.Thread(target=self.do_check, daemon=True).start()
-
-    def do_check(self):
-        data = check_updates()
-        GLib.idle_add(self.update_ui, data)
+        threading.Thread(target=self.do_check, kwargs={'sync_tray': False}, daemon=True).start()
+        return False
 
     def update_ui(self, data):
         self.set_ui_state(False)
-        
-        if data.get('total') == -1:
-            self.status_row.set_title("<b>Sistema occupato</b>")
-            self.status_row.set_subtitle("Un altro processo di apt è in corso. Riprova tra poco.")
-            self.btn_update.set_sensitive(False)
+
+        if data.get('total') == -2:
+            self.show_toast("Nessuna connessione a Internet")
             return False
 
+        if data.get('total') == -1:
+            if self.retry_count < 3:
+                self.retry_count += 1
+                self.status_row.set_title("<b>Sistema occupato</b>")
+                self.status_row.set_subtitle(f"Un altro processo apt è in corso. Riprovo tra 3 minuti (Tentativo {self.retry_count}/3)...")
+                self.btn_update.set_sensitive(False)
+                GLib.timeout_add_seconds(180, self.do_retry)
+            else:
+                self.status_row.set_title("<b>Sistema occupato</b>")
+                self.status_row.set_subtitle("Un altro processo apt è in corso. Riprova manualmente più tardi.")
+                self.btn_update.set_sensitive(False)
+            return False
+
+        self.retry_count = 0
+
         if data['total'] > 0:
-            self.status_row.set_title(f"<b>{data['total']} aggiornamenti disponibili</b>")
-            self.status_row.set_subtitle(f"APT: {data['apt']} | Flatpak: {data['flatpak']}")
-            self.btn_update.set_sensitive(True)
+            size_str = data.get('total_size', '0 MB')
+            apt_size_str = data.get('apt_size', '0 MB')
+            apt_count = data.get('apt', 0)
+            flatpak_count = data.get('flatpak', 0)
+
+            if apt_count == 0 and flatpak_count > 0:
+                self.status_row.set_title(f"<b>{flatpak_count} aggiornamenti Flatpak</b>")
+                self.status_row.set_subtitle("Nessun aggiornamento APT.")
+                self.btn_update.set_sensitive(True)
+            elif apt_count > 0 and apt_size_str == "0 MB":
+                self.status_row.set_title(f"<b>{apt_count} aggiornamenti APT (in scaglionamento)</b>")
+                self.status_row.set_subtitle("Nessun download richiesto al momento.")
+                self.btn_update.set_sensitive(False)
+            else:
+                self.status_row.set_title(f"<b>{data['total']} aggiornamenti disponibili ({size_str})</b>")
+                self.status_row.set_subtitle(f"APT: {apt_count} | Flatpak: {flatpak_count}")
+                self.btn_update.set_sensitive(True)
+
+            self.btn_details.set_sensitive(True)
         else:
             self.status_row.set_title("<b>Sistema aggiornato</b>")
             self.status_row.set_subtitle("Nessun aggiornamento trovato.")
             self.btn_update.set_sensitive(False)
+            self.btn_details.set_sensitive(False)
         return False
+
+    def on_show_details(self, btn):
+        pkgs = self.current_data.get('packages', [])
+        if not pkgs:
+            self.show_toast("Nessun pacchetto da mostrare.")
+            return
+
+        text = "Pacchetti APT da aggiornare:\n\n"
+        text += "\n".join([f"• {p}" for p in pkgs])
+
+        ScrollableTextWindow(self, "Pacchetti da Aggiornare", text)
+
+    def on_show_history(self, btn):
+        try:
+            with open('/var/log/apt/history.log', 'r') as f:
+                log_content = f.read()
+            blocks = log_content.strip().split("\n\n")
+            last_logs = "\n\n".join(blocks[-3:])
+
+            ScrollableTextWindow(self, "Cronologia Aggiornamenti", last_logs)
+        except Exception as e:
+            self.show_toast(f"Errore lettura log: {e}")
 
     def on_open_synaptic(self, btn):
         try:
             subprocess.Popen(['synaptic-pkexec'])
         except FileNotFoundError:
-            self.show_toast("Synaptic non è installato sul sistema.")
+            self.show_toast("Synaptic non è installato.")
 
     def on_open_software(self, btn):
         try:
@@ -146,105 +302,46 @@ class UpdateWindow(Adw.ApplicationWindow):
         except FileNotFoundError:
             self.show_toast("GNOME Software non è installato.")
 
-    # QUESTA È LA FUNZIONE CHE MANCAVA!
     def on_update_clicked(self, btn):
+        free_space = shutil.disk_usage('/').free
+        if free_space < 500 * 1024 * 1024:
+            self.show_toast("Spazio su disco insufficiente (minimo 500MB).")
+            return
+
         self.set_ui_state(True)
         self.status_row.set_title("Aggiornamento in corso...")
         self.status_row.set_subtitle("Controlla la finestra del terminale.")
         threading.Thread(target=self.run_update, daemon=True).start()
 
     def run_update(self):
-        terminal_cmd = []
-        
         try:
-            res = subprocess.run(['gsettings', 'get', 'org.gnome.desktop.default-applications.terminal', 'exec'], capture_output=True, text=True)
-            if res.returncode == 0:
-                term_name = res.stdout.strip().replace("'", "").replace('"', '')
-                if term_name and shutil.which(term_name):
-                    terminal_cmd = [term_name]
-        except FileNotFoundError:
-            pass
-
-        if not terminal_cmd:
-            term_env = os.environ.get('TERMINAL')
-            if term_env and shutil.which(term_env):
-                terminal_cmd = [term_env]
-
-        if not terminal_cmd and shutil.which('gnome-terminal'):
-            terminal_cmd = ['gnome-terminal']
-            
-        if not terminal_cmd and shutil.which('konsole'):
-            terminal_cmd = ['konsole']
-            
-        if not terminal_cmd:
-            GLib.idle_add(self.show_toast, "Errore: Nessun emulatore di terminale trovato.")
-            GLib.idle_add(self.update_finished, 1)
-            return
-
-        lock_file = "/tmp/debian-update-manager.lock"
-        success_file = "/tmp/debian-update-manager.success"
-        
-        for f in [lock_file, success_file]:
-            if os.path.exists(f):
-                os.remove(f)
-
-        with open(lock_file, 'w') as f:
-            f.write("running")
-
-        bash_script = (
-            'trap "rm -f /tmp/debian-update-manager.lock" EXIT SIGHUP SIGINT SIGTERM; '
-            'pkexec /usr/bin/debian-update-helper; '
-            'echo -e "\\n\\n=== AGGIORNAMENTO TERMINATO ==="; '
-            'read -p "Premi INVIO per chiudere questa finestra..."; '
-            'touch /tmp/debian-update-manager.success'
-        )
-        
-        if 'gnome-terminal' in terminal_cmd[0]:
-            cmd = ['gnome-terminal', '--title=Debian Update Manager', '--', 'bash', '-c', bash_script]
-        elif 'konsole' in terminal_cmd[0]:
-            cmd = ['konsole', '-e', 'bash', '-c', bash_script]
-        else:
-            cmd = terminal_cmd + ['bash', '-c', bash_script]
-
-        subprocess.run(['/usr/bin/pkill', '-USR2', '-f', 'debian-update-tray'])
-
-        try:
-            subprocess.Popen(cmd)
-            
-            start_time = time.time()
-            while os.path.exists(lock_file):
-                time.sleep(0.2)
-                if time.time() - start_time > 600: 
-                    subprocess.run(['rm', '-f', lock_file])
-                    break
-            
-            if os.path.exists(success_file):
-                os.remove(success_file)
-                subprocess.run(['/usr/bin/pkill', '-USR1', '-f', 'debian-update-tray'])
+            result = subprocess.run(['python3', '/usr/bin/debian-update-runner'])
+            if result.returncode == 0:
                 GLib.idle_add(self.update_finished, 0)
             else:
-                subprocess.run(['/usr/bin/pkill', '-USR1', '-f', 'debian-update-tray'])
                 GLib.idle_add(self.show_toast, "Aggiornamento interrotto.")
                 GLib.idle_add(self.update_finished, 1)
-                
         except Exception as e:
-            GLib.idle_add(self.show_toast, f"Errore avvio terminale: {e}")
+            GLib.idle_add(self.show_toast, f"Errore: {e}")
             GLib.idle_add(self.update_finished, 1)
 
     def update_finished(self, code):
         self.set_ui_state(False)
-        
         if code == 0:
-            self.show_toast("Aggiornamento completato con successo!")
+            self.show_toast("Aggiornamento completato!")
         else:
             self.status_row.set_title("Aggiornamento interrotto.")
-        
-        threading.Thread(target=self.do_check, daemon=True).start()
+        GLib.timeout_add(1000, self._delayed_check)
+
+    def _delayed_check(self):
+        threading.Thread(target=self.do_check, kwargs={'sync_tray': False}, daemon=True).start()
+        return False
 
     def show_toast(self, msg):
         t = Adw.Toast.new(msg)
         t.set_timeout(3)
         self.toast_overlay.add_toast(t)
+
 
 class UpdateApp(Adw.Application):
     def __init__(self):
@@ -254,7 +351,7 @@ class UpdateApp(Adw.Application):
         win = self.props.active_window or UpdateWindow(application=self)
         win.present()
 
+
 if __name__ == '__main__':
-    import signal
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     sys.exit(UpdateApp().run(sys.argv))
